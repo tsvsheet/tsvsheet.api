@@ -164,7 +164,8 @@ func TestComputedSpanIsBoundedOnBothAxes(t *testing.T) {
 func TestCellsDeltaCoversShrinkAndGrowth(t *testing.T) {
 	old := tsvsheet.Grid{{"1", "2"}, {"3"}}
 	next := tsvsheet.Grid{{"1", "9", "8"}}
-	delta := cellsDelta(old, next)
+	delta, err := cellsDelta(old, next)
+	require.NoError(t, err)
 	assert.Contains(t, delta, "B1\t9")
 	assert.Contains(t, delta, "C1\t8")
 	assert.Contains(t, delta, "A2\t\n")
@@ -173,7 +174,9 @@ func TestCellsDeltaCoversShrinkAndGrowth(t *testing.T) {
 
 func TestCellsDeltaEqualGridsIsEmpty(t *testing.T) {
 	grid := tsvsheet.Grid{{"1"}}
-	assert.Empty(t, cellsDelta(grid, grid))
+	delta, err := cellsDelta(grid, grid)
+	require.NoError(t, err)
+	assert.Empty(t, delta)
 }
 
 // TestParseRefEmitsThePathSentinel pins the error this package emits for a

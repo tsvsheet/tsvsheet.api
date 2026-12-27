@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	tsvsheet "github.com/tsvsheet/go-tsvsheet"
 
@@ -63,9 +64,12 @@ func (c Client) roundTrip(
 		return answer{}, document.ErrUnavailable.With(err, "doc", string(doc))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	read, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	read, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		return answer{}, document.ErrUnavailable.With(err, "doc", string(doc))
+	}
+	if len(read) > maxBodyBytes {
+		return answer{}, tsvsheet.ErrDocTooLarge.With(nil, "doc", string(doc), "bytes", maxBodyBytes)
 	}
 	return answer{status: resp.StatusCode, etag: revisionOf(entityTag(resp.Header.Get("ETag"))), body: read}, nil
 }
@@ -79,21 +83,18 @@ func (c Client) request(
 	body []byte,
 	headers []header,
 ) (*http.Request, error) {
-	// The path is checked before joining: URL joining CLEANS "..", so an
+	// The path is checked first: a server CLEANS ".." in a URL, so an
 	// unvalidated traversal would silently address a different document
 	// instead of being refused — and would escape the base's mount point.
 	if err := document.Validate(doc); err != nil {
 		return nil, err
 	}
-	// A base URL that will not join is a misconfigured port, not a statement
+	// A base URL that does not parse is a misconfigured port, not a statement
 	// about the document — a caller must not read it as "no such sheet".
-	target, err := url.JoinPath(string(c.base), string(doc))
-	if err != nil {
-		return nil, document.ErrUnavailable.With(err, "base", string(c.base), "doc", string(doc))
-	}
+	target := strings.TrimSuffix(string(c.base), "/") + "/" + escaped(doc)
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {
-		return nil, document.ErrUnavailable.With(err, "doc", string(doc))
+		return nil, document.ErrUnavailable.With(err, "base", string(c.base), "doc", string(doc))
 	}
 	if mediaType != "" {
 		req.Header.Set("Accept", mediaType)
@@ -108,6 +109,16 @@ func (c Client) request(
 		req.Header.Set(h.name, h.value)
 	}
 	return req, nil
+}
+
+// escaped returns the path of a document for a URL. A percent sign, a question mark
+// and a number sign are part of a file name, and they have a meaning in a URL.
+func escaped(doc document.DocPath) string {
+	parts := strings.Split(string(doc), "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
 }
 
 // entityTag is an ETag header value, quotes and all.

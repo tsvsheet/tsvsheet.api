@@ -5,30 +5,49 @@ package api
 import (
 	"fmt"
 	"net/http"
-	"strconv"
+	"strings"
+
+	tsvsheet "github.com/tsvsheet/go-tsvsheet"
 
 	"github.com/tsvsheet/tsvsheet.api/document"
 )
 
-// serveFeed streams doc's events as Server-Sent Events until the client goes
-// away or the document is deleted.
-func (handler Handler) serveFeed(w http.ResponseWriter, r *http.Request, doc document.DocPath, headRev string) {
-	sub := handler.hub.subscribe(doc, lastEventID(r))
+// feed streams the events of a document until the client goes away or the document
+// is deleted. The document must exist. A HEAD request gets the headers only.
+func (handler Handler) feed(w http.ResponseWriter, r *http.Request, doc document.DocPath) {
+	head, sub, err := handler.join(r, doc)
+	if err != nil {
+		handler.writeError(w, err)
+		return
+	}
 	defer sub.cancel()
 	w.Header().Set("Content-Type", TypeStream)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Vary", "Accept")
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	flush := flusherOf(w)
-	flush()
 	if sub.isReset {
-		writeEvent(w, feedEvent{name: eventReset, data: metaRev + "\t" + headRev})
-		flush()
+		writeEvent(w, feedEvent{name: eventReset, data: metaRev + "\t" + string(head)})
 	}
 	for _, event := range sub.replay {
 		writeEvent(w, event)
-		flush()
 	}
+	flush()
 	streamLive(w, r, sub.live, flush)
+}
+
+// join subscribes to the feed and reads the current revision in one turn, so no
+// change falls between the two.
+func (handler Handler) join(r *http.Request, doc document.DocPath) (tsvsheet.RevisionHex, subscription, error) {
+	defer handler.turns.take(doc)()
+	snap, err := handler.config.Port.Get(r.Context(), doc)
+	if err != nil {
+		return "", subscription{}, err
+	}
+	return snap.Rev, handler.hub.subscribe(doc, resumePoint(r.Header.Get("Last-Event-ID"))), nil
 }
 
 // streamLive forwards live events until the subscription closes or the
@@ -63,8 +82,8 @@ func forwardEvent(w http.ResponseWriter, event feedEvent, isOpen streamOpen, flu
 // writeEvent emits one SSE frame; multi-line payloads become repeated data
 // lines, as the SSE format defines.
 func writeEvent(w http.ResponseWriter, event feedEvent) {
-	if event.id > 0 {
-		_, _ = fmt.Fprintf(w, "id: %d\n", event.id)
+	if id := event.id.String(); id != "" {
+		_, _ = fmt.Fprintf(w, "id: %s\n", id)
 	}
 	_, _ = fmt.Fprintf(w, "event: %s\n", event.name)
 	for _, line := range splitDataLines(feedData(event.data)) {
@@ -77,20 +96,15 @@ func writeEvent(w http.ResponseWriter, event feedEvent) {
 type feedData string
 
 // splitDataLines splits a payload for SSE data framing, dropping a trailing
-// newline's empty tail.
+// newline's empty tail. A CR also ends a line in SSE. Only a comment line of a batch can
+// hold a single CR, so it becomes a space: the payload cannot write lines of its own.
 func splitDataLines(data feedData) []string {
-	lines := []string{}
-	start := 0
-	for i := 0; i < len(data); i++ {
-		if data[i] == '\n' {
-			lines = append(lines, string(data[start:i]))
-			start = i + 1
-		}
+	text := strings.NewReplacer("\r\n", "\n", "\r", " ").Replace(string(data))
+	text = strings.TrimSuffix(text, "\n")
+	if text == "" {
+		return nil
 	}
-	if start < len(data) {
-		lines = append(lines, string(data[start:]))
-	}
-	return lines
+	return strings.Split(text, "\n")
 }
 
 // flusherOf returns the writer's flush, or a no-op when the writer cannot
@@ -100,15 +114,6 @@ func flusherOf(w http.ResponseWriter) func() {
 		return f.Flush
 	}
 	return func() {}
-}
-
-// lastEventID reads the SSE resume header (0 when absent or malformed).
-func lastEventID(r *http.Request) int64 {
-	id, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
-	if err != nil || id < 0 {
-		return 0
-	}
-	return id
 }
 
 // The feed's event names and metadata keys.

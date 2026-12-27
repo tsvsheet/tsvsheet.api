@@ -18,13 +18,16 @@ import (
 	"github.com/tsvsheet/tsvsheet.api/client"
 )
 
-// tagFor is the entity tag a well-behaved server sends for source bytes.
-func tagFor(t *testing.T, src string) string {
+// revOf is the revision of source text.
+func revOf(t *testing.T, src string) tsvsheet.RevisionHex {
 	t.Helper()
 	doc, err := tsvsheet.ParseDocument([]byte(src))
 	require.NoError(t, err)
-	return `"` + string(tsvsheet.Revision(doc)) + `"`
+	return tsvsheet.Revision(doc)
 }
+
+// tagFor is the entity tag a well-behaved server sends for source bytes.
+func tagFor(t *testing.T, src string) string { return `"` + string(revOf(t, src)) + `"` }
 
 // serveDoc writes a source document the way the real handler does, tag and all.
 func serveDoc(t *testing.T, w http.ResponseWriter, src string) {

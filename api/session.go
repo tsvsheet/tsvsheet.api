@@ -14,13 +14,18 @@ type subscription struct {
 	isReset bool
 }
 
-// unsubscribe removes a subscriber if still registered.
+// unsubscribe removes a subscriber, and the feed with it when the feed has no other
+// subscriber and no event. For a deleted document there is nothing to remove, or a
+// newer feed that does not hold the subscriber.
 func (h *hub) unsubscribe(doc document.DocPath, ch chan feedEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	feed := h.feedOf(doc)
-	if _, ok := feed.subs[ch]; ok {
-		close(ch)
-		delete(feed.subs, ch)
+	feed, ok := h.docs[doc]
+	if !ok {
+		return
+	}
+	delete(feed.subs, ch)
+	if len(feed.subs) == 0 && len(feed.ring) == 0 {
+		delete(h.docs, doc)
 	}
 }

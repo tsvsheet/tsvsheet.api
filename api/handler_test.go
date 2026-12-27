@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -168,4 +170,46 @@ func TestIfMatchEmitsThePreconditionSentinel(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, document.ErrPrecondition)
 	assert.Equal(t, http.StatusBadRequest, int(status))
+}
+
+// TestRefusedMethodsNameTheOnesThatWork: a 405 without Allow breaks the HTTP contract.
+func TestRefusedMethodsNameTheOnesThatWork(t *testing.T) {
+	h := newHandler(t, map[string]string{"a.tsvt": "1\n"}, WithComputePlane)
+	assert.Equal(t, allowedMethods, do(h, http.MethodPatch, "/a.tsvt", "", nil).Header().Get("Allow"))
+	assert.Equal(t, readMethods, do(h, http.MethodPut, "/a.tsvt!A1", "", nil).Header().Get("Allow"))
+}
+
+// TestInternalErrorStaysOnTheServer: the cause can name a file of the server, so the
+// log gets it and the response does not.
+func TestInternalErrorStaysOnTheServer(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.tsvt"), []byte("=(\n"), 0o600))
+	port, err := store.Open(store.RootDir(dir), tsvsheet.DefaultLimits())
+	require.NoError(t, err)
+	var log bytes.Buffer
+	for _, logger := range []*slog.Logger{nil, slog.New(slog.NewTextHandler(&log, nil))} {
+		h := NewHandler(Config{Port: port, Logger: logger})
+		rec := do(h, http.MethodGet, "/a.tsvt", "", nil)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, rec.Body.String(), "the server log holds the cause")
+		assert.NotContains(t, rec.Body.String(), "a.tsvt")
+	}
+	assert.Contains(t, log.String(), "a.tsvt")
+}
+
+// TestBatchIsBoundedByTheLimits: a batch of more lines than a document has cells is
+// refused before it is parsed.
+func TestBatchIsBoundedByTheLimits(t *testing.T) {
+	h := newHandler(t, map[string]string{"a.tsvt": "1\n"}, DocumentPlaneOnly).(Handler)
+	h.config.Limits.ResidentCells = 1
+	rec := do(h, http.MethodPost, "/a.tsvt", "setCell\tA1\t2\nsetCell\tA1\t3\n", map[string]string{
+		"Content-Type": TypeEdits, "If-Match": etag(t, "1\n"),
+	})
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Contains(t, rec.Body.String(), string(SlugDocTooLarge))
+}
+
+// TestClockDefaultsToTheSystem: a config without a clock still computes.
+func TestClockDefaultsToTheSystem(t *testing.T) {
+	assert.WithinDuration(t, time.Now(), NewHandler(Config{}).config.Clock(), time.Minute)
 }

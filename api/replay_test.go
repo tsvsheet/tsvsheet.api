@@ -13,15 +13,23 @@ import (
 	tsvsheet "github.com/tsvsheet/go-tsvsheet"
 )
 
-func TestReplayCacheResetsWhenFull(t *testing.T) {
-	handler := NewHandler(Config{})
-	for i := range replayCap {
-		handler.replay.seen["doc\x00k"+strconv.Itoa(i)] = replayOutcome{rev: "r"}
+// TestReplayCacheDropsTheOldest: a full cache forgets one result, and it is the one
+// that a client is least likely to ask for again.
+func TestReplayCacheDropsTheOldest(t *testing.T) {
+	cache := newReplayCache()
+	keyOf := func(n int) digest { return replayKey("doc", idempotencyKey(strconv.Itoa(n))) }
+	for n := range replayCap + 1 {
+		cache.add(keyOf(n), replayOutcome{rev: tsvsheet.RevisionHex(strconv.Itoa(n))})
 	}
-	req := httptest.NewRequest(http.MethodPost, "/doc", nil)
-	req.Header.Set("Idempotency-Key", "fresh")
-	handler.remember(req, "doc", tsvsheet.RevisionHex("new"), []byte("body"))
-	assert.Len(t, handler.replay.seen, 1)
+	_, held := cache.find(keyOf(0))
+	assert.False(t, held, "the oldest result made room")
+	for _, n := range []int{1, replayCap} {
+		outcome, ok := cache.find(keyOf(n))
+		assert.True(t, ok, n)
+		assert.Equal(t, strconv.Itoa(n), string(outcome.rev))
+	}
+	assert.Len(t, cache.seen, replayCap)
+	assert.Len(t, cache.order, replayCap)
 }
 
 func TestRememberWithoutKeyIsNoOp(t *testing.T) {

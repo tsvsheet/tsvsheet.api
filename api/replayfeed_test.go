@@ -105,11 +105,11 @@ func TestHubRingOverflowForcesReset(t *testing.T) {
 		h.broadcast("doc", eventChanged, "n"+strconv.Itoa(i))
 	}
 	// A resume point below the retained window resets.
-	sub := h.subscribe("doc", 1)
+	sub := h.subscribe("doc", at(h, 1))
 	defer sub.cancel()
 	assert.True(t, sub.isReset)
 	// A resume point inside the window replays exactly the tail.
-	tail := h.subscribe("doc", int64(ringCap+5))
+	tail := h.subscribe("doc", at(h, ringCap+5))
 	defer tail.cancel()
 	assert.False(t, tail.isReset)
 	assert.Len(t, tail.replay, 5)
@@ -123,7 +123,7 @@ func TestHubFreshSubscriberGetsNoBacklog(t *testing.T) {
 	for i := range 5 {
 		h.broadcast("doc", eventChanged, "n"+strconv.Itoa(i))
 	}
-	sub := h.subscribe("doc", 0)
+	sub := h.subscribe("doc", "")
 	defer sub.cancel()
 	assert.Empty(t, sub.replay)
 	assert.False(t, sub.isReset)
@@ -157,14 +157,14 @@ func TestHubRetainsTheNewestEvent(t *testing.T) {
 func TestHubResumeBeyondSequenceForcesReset(t *testing.T) {
 	h := newHub()
 	h.broadcast("doc", eventChanged, "x")
-	sub := h.subscribe("doc", 99)
+	sub := h.subscribe("doc", at(h, 99))
 	defer sub.cancel()
 	assert.True(t, sub.isReset)
 }
 
 func TestHubDropsSaturatedSubscriber(t *testing.T) {
 	h := newHub()
-	sub := h.subscribe("doc", 0)
+	sub := h.subscribe("doc", "")
 	for i := range subCap + 1 {
 		h.broadcast("doc", eventChanged, "n"+strconv.Itoa(i))
 	}
@@ -177,6 +177,70 @@ func TestHubDropsSaturatedSubscriber(t *testing.T) {
 	// A cancel after the drop is a no-op, and later broadcasts don't panic.
 	sub.cancel()
 	h.broadcast("doc", eventChanged, "after")
+}
+
+// at is a position in the journal of "doc", as a client sends it.
+func at(h *hub, seq int64) resumePoint {
+	return resumePoint(eventID{journal: h.docs["doc"].journal, seq: seq}.String())
+}
+
+// TestHubResumeAtTheEdges covers the first and the last position that a journal can
+// serve, and the ones next to them.
+func TestHubResumeAtTheEdges(t *testing.T) {
+	h := newHub()
+	for i := range ringCap + 10 {
+		h.broadcast("doc", eventChanged, "n"+strconv.Itoa(i))
+	}
+	for seq, want := range map[int64]int{9: -1, 10: ringCap, 11: ringCap - 1, ringCap + 10: 0, ringCap + 11: -1, -1: -1} {
+		sub := h.subscribe("doc", at(h, seq))
+		assert.Equal(t, want < 0, sub.isReset, seq)
+		assert.Len(t, sub.replay, max(want, 0), seq)
+	}
+}
+
+// TestHubResumeFromAnotherJournalForcesReset: after a restart, or for a document that
+// was deleted and made again, the same number names another change.
+func TestHubResumeFromAnotherJournalForcesReset(t *testing.T) {
+	before, after := newHub(), newHub()
+	for _, h := range []*hub{before, after} {
+		h.broadcast("doc", eventChanged, "one")
+		h.broadcast("doc", eventChanged, "two")
+	}
+	for _, last := range []resumePoint{at(before, 1), "1", "x", "-", "-1", "x-y"} {
+		sub := after.subscribe("doc", last)
+		assert.True(t, sub.isReset, last)
+		assert.Empty(t, sub.replay, last)
+	}
+	first := at(after, 1)
+	after.end("doc")
+	after.broadcast("doc", eventChanged, "other")
+	assert.True(t, after.subscribe("doc", first).isReset)
+}
+
+// TestHubForgetsAnIdleFeed: a feed with no event and no subscriber costs nothing.
+func TestHubForgetsAnIdleFeed(t *testing.T) {
+	h := newHub()
+	one, two := h.subscribe("doc", ""), h.subscribe("doc", "")
+	one.cancel()
+	assert.Len(t, h.docs, 1, "the second subscriber still holds the feed")
+	two.cancel()
+	assert.Empty(t, h.docs)
+
+	h.broadcast("doc", eventChanged, "x")
+	h.subscribe("doc", "").cancel()
+	assert.Len(t, h.docs, 1, "the journal still serves a reconnect")
+}
+
+// TestHubCancelLeavesTheNextFeedAlone: a late cancel for a deleted document does not
+// remove the feed of a new document with the same name.
+func TestHubCancelLeavesTheNextFeedAlone(t *testing.T) {
+	h := newHub()
+	old := h.subscribe("doc", "")
+	h.end("doc")
+	next := h.subscribe("doc", "")
+	old.cancel()
+	h.broadcast("doc", eventChanged, "x")
+	assert.Equal(t, "x", (<-next.live).data)
 }
 
 // plainWriter is a ResponseWriter with no Flush support.
@@ -200,6 +264,8 @@ func TestStreamLiveEndsOnClosedChannel(t *testing.T) {
 func TestSplitDataLinesKeepsUnterminatedTail(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, splitDataLines(feedData("a\nb")))
 	assert.Equal(t, []string{"a", "b"}, splitDataLines(feedData("a\nb\n")))
+	assert.Equal(t, []string{"a", "b", "", "c"}, splitDataLines(feedData("a\r\nb\n\nc\r\n")))
+	assert.Equal(t, []string{"a event: x"}, splitDataLines(feedData("a\revent: x")), "a CR cannot end a line")
 	assert.Empty(t, splitDataLines(feedData("")))
 }
 

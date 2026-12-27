@@ -52,7 +52,7 @@ func NewWithLimits(base BaseURL, doer Doer, limits tsvsheet.Limits) Client {
 
 // maxBodyBytes bounds a response body, so a misbehaving server does not
 // exhaust the client the way an unbounded read would —
-// TestOversizeResponseIsTruncatedNotFatal asserts the bound holds.
+// TestResponseSizeIsBounded asserts the bound holds.
 const maxBodyBytes = 8 << 20
 
 // Get reads the document's canonical source and revision.
@@ -64,7 +64,7 @@ func (c Client) Get(ctx context.Context, doc document.DocPath) (document.Snapsho
 	if got.status != http.StatusOK {
 		return document.Snapshot{}, problemError(got)
 	}
-	return snapshotOf(got.body, got.etag)
+	return snapshotOf(got.body, got.etag, c.limits)
 }
 
 // Apply folds an edits batch over the document at the expected revision.
@@ -77,6 +77,15 @@ func (c Client) Apply(
 	before, err := c.Get(ctx, doc)
 	if err != nil {
 		return document.Applied{}, err
+	}
+	if before.Rev != expect {
+		return document.Applied{}, document.ErrPrecondition.With(
+			nil,
+			"expect",
+			string(expect),
+			"at",
+			string(before.Rev),
+		)
 	}
 	got, err := c.roundTrip(ctx, http.MethodPost, doc, api.TypeEdits, batch.Text(), conditional(expect))
 	if err != nil {
@@ -141,10 +150,10 @@ func (c Client) Put(
 	if got.status != http.StatusOK && got.status != http.StatusCreated {
 		return document.Snapshot{}, false, problemError(got)
 	}
-	// The server stores the canonical form, which may differ from the body
-	// sent, so the snapshot returned is what it now holds — not what was
-	// posted.
-	stored, err := c.Get(ctx, doc)
+	// The snapshot comes from the body that the server accepted, not from a second
+	// read: another writer could change the document between the two. The entity tag
+	// proves that the server stored the same document.
+	stored, err := snapshotOf(body, got.etag, c.limits)
 	if err != nil {
 		return document.Snapshot{}, false, err
 	}

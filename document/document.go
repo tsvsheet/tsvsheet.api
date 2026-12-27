@@ -128,5 +128,5 @@ const DocExtension = ".tsvt"
 // ExpectAbsent. A zero value states no expectation at all, and a mutation
 // refuses it: writing without a precondition is the silent overwrite the plane
 // exists to prevent. See TestExpectStatesOneRequirement and
-// TestConformanceZeroPreconditionIsRefused.
+// the behaviour "zero-expect" of the conformance package.
 func (e Expect) IsZero() bool { return e.rev == "" && !e.isAbsent }

@@ -1,6 +1,10 @@
 package api
 
-import "strings"
+import (
+	"slices"
+	"strconv"
+	"strings"
+)
 
 // The +tsv media-type family the API speaks. TypeDoc and TypeEdits are the
 // document plane's own; the §9 vendor types (TypeSheet through TypeRange) mean
@@ -32,42 +36,66 @@ type mediaExpr string
 // stripped, lowercased.
 type acceptSet []string
 
-// parseAccept reads an Accept header into its base types. Quality values and
-// other parameters are dropped: the API's negotiation is by the fixed
-// precedence its planes define, not by client weighting.
+// parseAccept reads an Accept header into its base types. A type with the quality 0 is
+// one that the client refuses, so it is not in the set. Other parameters are dropped:
+// the API negotiates by the fixed precedence that its planes define, not by client
+// weighting.
 func parseAccept(header acceptHeader) acceptSet {
+	if strings.TrimSpace(string(header)) == "" {
+		return acceptSet{"*/*"}
+	}
 	var set acceptSet
 	for _, part := range strings.Split(string(header), ",") {
 		base := mediaBase(mediaExpr(part))
-		if base != "" {
+		if base != "" && !isRefused(mediaExpr(part)) {
 			set = append(set, base)
 		}
 	}
 	return set
 }
 
-// has reports whether the set names the exact base type.
-func (a acceptSet) has(base string) bool {
-	for _, t := range a {
-		if t == base {
+// isRefused reports whether an expression has the quality 0.
+func isRefused(expr mediaExpr) bool {
+	for param := range strings.SplitSeq(string(expr), ";") {
+		name, value, _ := strings.Cut(strings.TrimSpace(param), "=")
+		weight, err := strconv.ParseFloat(value, 64)
+		if strings.EqualFold(name, "q") && err == nil && weight == 0 {
 			return true
 		}
 	}
 	return false
 }
+
+// has reports whether the set names the exact base type.
+func (a acceptSet) has(base string) bool { return slices.Contains(a, base) }
 
 // hasAny reports whether the set names any of the base types.
-func (a acceptSet) hasAny(bases ...string) bool {
-	for _, b := range bases {
-		if a.has(b) {
-			return true
-		}
-	}
-	return false
+func (a acceptSet) hasAny(bases ...string) bool { return slices.ContainsFunc(bases, a.has) }
+
+// wildcard reports whether the set takes any application type. An empty header does:
+// parseAccept reads it as */*.
+func (a acceptSet) wildcard() bool { return a.hasAny("*/*", "application/*") }
+
+// covers reports whether a wildcard of the set takes a type.
+func (a acceptSet) covers(served mediaType) bool {
+	tree, _, _ := strings.Cut(string(served), "/")
+	return a.hasAny("*/*", tree+"/*")
 }
 
-// wildcard reports whether the set accepts anything (empty header included).
-func (a acceptSet) wildcard() bool { return len(a) == 0 || a.has("*/*") }
+// choose returns the first offer that the set names, else the first offer that a
+// wildcard of the set takes.
+func (a acceptSet) choose(offers []mediaType) (mediaType, bool) {
+	for _, offer := range offers {
+		if a.has(string(offer)) {
+			return offer, true
+		}
+	}
+	at := slices.IndexFunc(offers, a.covers)
+	if at < 0 {
+		return "", false
+	}
+	return offers[at], true
+}
 
 // mediaBase strips parameters and normalizes one media-type expression.
 func mediaBase(expr mediaExpr) string {

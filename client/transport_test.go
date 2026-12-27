@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -17,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 	tsvsheet "github.com/tsvsheet/go-tsvsheet"
 
-	"github.com/tsvsheet/tsvsheet.api/api"
 	"github.com/tsvsheet/tsvsheet.api/client"
 	"github.com/tsvsheet/tsvsheet.api/document"
 )
@@ -48,20 +48,20 @@ func TestMalformedBaseURLIsRefusedAsAPath(t *testing.T) {
 	assert.ErrorIs(t, err, document.ErrUnavailable)
 }
 
-func TestOversizeResponseIsTruncatedNotFatal(t *testing.T) {
+func TestResponseSizeIsBounded(t *testing.T) {
 	t.Parallel()
-	// The bound exists so a misbehaving server cannot exhaust the client; a
-	// body past it can only fail to parse, never consume unbounded memory.
-	c := answering(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", api.TypeDoc)
-		_, _ = w.Write([]byte(strings.Repeat("x\n", (8<<20)/2+16)))
-	})
-	snap, err := c.Get(context.Background(), "a.tsvt")
-	if err != nil {
-		assert.ErrorIs(t, err, document.ErrUnavailable)
-		return
+	// The bound exists so a misbehaving server cannot exhaust the client. The caller
+	// learns that the document is too large, not that the server is broken.
+	const limit = 8 << 20
+	for size, want := range map[int]error{limit: nil, limit + 2: tsvsheet.ErrDocTooLarge} {
+		src := strings.Repeat(strings.Repeat("x", 1023)+"\n", limit/1024) + strings.Repeat("y\n", (size-limit)/2)
+		c := answering(t, func(w http.ResponseWriter, _ *http.Request) { serveDoc(t, w, src) })
+		snap, err := c.Get(context.Background(), "a.tsvt")
+		require.ErrorIs(t, err, want)
+		if want == nil {
+			assert.Len(t, snap.Text, limit)
+		}
 	}
-	assert.LessOrEqual(t, len(snap.Text), 8<<20+1)
 }
 
 // erroringBody answers a request but fails while its body is read, standing in
@@ -148,7 +148,7 @@ func TestApplyReportsATransportFaultOnTheWrite(t *testing.T) {
 	c := client.New("http://server", readableThenTornDoer{})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tA1\tx\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "abc")
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, "1\n"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, document.ErrUnavailable)
 }
@@ -169,7 +169,24 @@ func TestApplyReportsATransportFaultOnTheWriteAfterAGoodRead(t *testing.T) {
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tB1\t9\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "")
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, served))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, document.ErrUnavailable)
+}
+
+// TestBaseURLCanEndInASlash: both spellings of a base address one document.
+func TestBaseURLCanEndInASlash(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/base/a.tsvt" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		serveDoc(t, w, "1\n")
+	}))
+	t.Cleanup(server.Close)
+	for _, base := range []string{"/base", "/base/"} {
+		_, err := client.New(client.BaseURL(server.URL+base), server.Client()).Get(context.Background(), "a.tsvt")
+		require.NoError(t, err, base)
+	}
 }

@@ -1,5 +1,5 @@
-// White-box failure-path tests: the write/rename/remove stubs are
-// process-global, so every test here runs serially and restores what it swaps.
+// White-box failure-path tests: a tree that fails one operation stands in for a
+// filesystem that does.
 package store
 
 import (
@@ -8,8 +8,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,28 +30,26 @@ func seeded(t *testing.T) (*Store, string) {
 	return st, dir
 }
 
-// revOf content-addresses src.
-func revOf(t *testing.T, src string) tsvsheet.RevisionHex {
+// oldRev is the revision of the document that seeded makes.
+func oldRev(t *testing.T) tsvsheet.RevisionHex {
 	t.Helper()
-	doc, err := tsvsheet.ParseDocument([]byte(src))
+	doc, err := tsvsheet.ParseDocument([]byte("1\n"))
 	require.NoError(t, err)
 	return tsvsheet.Revision(doc)
 }
 
-// batchOf parses one edits document.
-func batchOf(t *testing.T, src string) tsvsheet.Edits {
+// edit is a batch that changes that document.
+func edit(t *testing.T) tsvsheet.Edits {
 	t.Helper()
-	batch, err := tsvsheet.ParseEdits([]byte(src))
+	batch, err := tsvsheet.ParseEdits([]byte("setCell\tA1\t2\n"))
 	require.NoError(t, err)
 	return batch
 }
 
 func TestWriteFailureLeavesDocumentIntact(t *testing.T) {
 	st, dir := seeded(t)
-	prev := writeFileIn
-	writeFileIn = func(*os.Root, string, []byte, os.FileMode) error { return errors.New("disk full") }
-	t.Cleanup(func() { writeFileIn = prev })
-	_, err := st.Apply(t.Context(), "a.tsvt", batchOf(t, "setCell\tA1\t2\n"), revOf(t, "1\n"))
+	st.root = faultyTree{tree: st.root, openFile: errors.New("disk full")}
+	_, err := st.Apply(t.Context(), "a.tsvt", edit(t), oldRev(t))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrWrite)
 	saved, readErr := os.ReadFile(filepath.Join(dir, "a.tsvt"))
@@ -59,10 +59,8 @@ func TestWriteFailureLeavesDocumentIntact(t *testing.T) {
 
 func TestRenameFailureRemovesStagingAndLeavesDocument(t *testing.T) {
 	st, dir := seeded(t)
-	prev := renameIn
-	renameIn = func(*os.Root, string, string) error { return errors.New("cross-device") }
-	t.Cleanup(func() { renameIn = prev })
-	_, _, err := st.Put(t.Context(), "a.tsvt", []byte("2\n"), document.ExpectRev(revOf(t, "1\n")))
+	st.root = faultyTree{tree: st.root, rename: errors.New("cross-device")}
+	_, _, err := st.Put(t.Context(), "a.tsvt", []byte("2\n"), document.ExpectRev(oldRev(t)))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrWrite)
 	saved, readErr := os.ReadFile(filepath.Join(dir, "a.tsvt"))
@@ -75,10 +73,8 @@ func TestRenameFailureRemovesStagingAndLeavesDocument(t *testing.T) {
 
 func TestRemoveFailureSurfacesAsWriteError(t *testing.T) {
 	st, _ := seeded(t)
-	prev := removeIn
-	removeIn = func(*os.Root, string) error { return errors.New("busy") }
-	t.Cleanup(func() { removeIn = prev })
-	err := st.Delete(t.Context(), "a.tsvt", revOf(t, "1\n"))
+	st.root = faultyTree{tree: st.root, remove: errors.New("busy")}
+	err := st.Delete(t.Context(), "a.tsvt", oldRev(t))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrWrite)
 }
@@ -128,22 +124,211 @@ func TestMkdirFailureSurfacesAsWriteError(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(RootDir(dir), tsvsheet.DefaultLimits())
 	require.NoError(t, err)
-	prev := mkdirIn
-	mkdirIn = func(*os.Root, string, os.FileMode) error { return errors.New("read-only fs") }
-	t.Cleanup(func() { mkdirIn = prev })
+	st.root = faultyTree{tree: st.root, mkdir: errors.New("read-only fs")}
 	_, _, putErr := st.Put(t.Context(), "sub/x.tsvt", []byte("1\n"), document.ExpectAbsent())
 	require.Error(t, putErr)
 	assert.ErrorIs(t, putErr, ErrWrite)
 }
 
-func TestReadFailureOnDirectoryDocument(t *testing.T) {
-	dir := t.TempDir()
+func TestReadFailureSurfacesAsReadError(t *testing.T) {
+	st, _ := seeded(t)
+	st.root = faultyTree{tree: st.root, read: errors.New("bad sector")}
+	_, getErr := st.Get(t.Context(), "a.tsvt")
+	require.ErrorIs(t, getErr, ErrRead)
+}
+
+// TestDirectoryIsNotADocument: a directory with the name of a document reads as
+// missing, and a write neither replaces it nor blames the server.
+func TestDirectoryIsNotADocument(t *testing.T) {
+	st, dir := seeded(t)
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "d.tsvt"), 0o700))
-	st, err := Open(RootDir(dir), tsvsheet.DefaultLimits())
-	require.NoError(t, err)
 	_, getErr := st.Get(t.Context(), "d.tsvt")
-	require.Error(t, getErr)
-	assert.ErrorIs(t, getErr, ErrRead)
+	require.ErrorIs(t, getErr, document.ErrMissing)
+	_, _, putErr := st.Put(t.Context(), "d.tsvt", []byte("1\n"), document.ExpectAbsent())
+	require.ErrorIs(t, putErr, document.ErrMissing)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 2, "no staged file is left")
+}
+
+// TestPipeIsNotADocument: a read of a pipe would wait for a writer, and a rename would
+// replace the pipe.
+func TestPipeIsNotADocument(t *testing.T) {
+	st, dir := seeded(t)
+	st.root = pipeTree{tree: st.root}
+	_, getErr := st.Get(t.Context(), "a.tsvt")
+	require.ErrorIs(t, getErr, document.ErrMissing)
+	_, _, putErr := st.Put(t.Context(), "a.tsvt", []byte("2\n"), document.ExpectAbsent())
+	require.ErrorIs(t, putErr, document.ErrMissing)
+	saved, err := os.ReadFile(filepath.Join(dir, "a.tsvt"))
+	require.NoError(t, err)
+	assert.Equal(t, "1\n", string(saved), "nothing replaced it")
+}
+
+// pipeTree reports each file as a pipe.
+type pipeTree struct{ tree }
+
+func (pipeTree) Stat(string) (os.FileInfo, error) {
+	return fstest.MapFS{"p": {Mode: os.ModeNamedPipe}}.Stat("p")
+}
+
+// TestNamesTheFilesystemRefusesAreMissing covers a write as well as a read: neither
+// is a fault of the server.
+func TestNamesTheFilesystemRefusesAreMissing(t *testing.T) {
+	st, dir := seeded(t)
+	for _, name := range []DocPath{DocPath(strings.Repeat("n", 300) + ".tsvt"), "a\x00b.tsvt"} {
+		_, getErr := st.Get(t.Context(), name)
+		require.ErrorIs(t, getErr, document.ErrMissing)
+		_, _, putErr := st.Put(t.Context(), name, []byte("1\n"), document.ExpectAbsent())
+		require.ErrorIs(t, putErr, document.ErrMissing)
+	}
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "no staged file is left")
+}
+
+// TestWriteKeepsThePermissions: an edit changes the text of a file and nothing else.
+func TestWriteKeepsThePermissions(t *testing.T) {
+	st, dir := seeded(t)
+	file := filepath.Join(dir, "a.tsvt")
+	require.NoError(t, os.Chmod(file, 0o664))
+	_, err := st.Apply(t.Context(), "a.tsvt", edit(t), oldRev(t))
+	require.NoError(t, err)
+	info, err := os.Stat(file)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o664), info.Mode().Perm())
+
+	_, _, err = st.Put(t.Context(), "new.tsvt", []byte("1\n"), document.ExpectAbsent())
+	require.NoError(t, err)
+	info, err = os.Stat(filepath.Join(dir, "new.tsvt"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "a new document is private")
+}
+
+// TestWriteFollowsALink: the target of a link changes, and the link stays a link.
+func TestWriteFollowsALink(t *testing.T) {
+	st, dir := seeded(t)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
+	require.NoError(t, os.Symlink("sub/mid.tsvt", filepath.Join(dir, "link.tsvt")))
+	require.NoError(t, os.Symlink("../a.tsvt", filepath.Join(dir, "sub", "mid.tsvt")))
+	_, err := st.Apply(t.Context(), "link.tsvt", edit(t), oldRev(t))
+	require.NoError(t, err)
+	saved, err := os.ReadFile(filepath.Join(dir, "a.tsvt"))
+	require.NoError(t, err)
+	assert.Equal(t, "2\n", string(saved))
+	for _, link := range []string{"link.tsvt", "sub/mid.tsvt"} {
+		info, statErr := os.Lstat(filepath.Join(dir, link))
+		require.NoError(t, statErr)
+		assert.Equal(t, os.ModeSymlink, info.Mode().Type(), link)
+	}
+}
+
+// TestWriteRefusesALinkThatLeavesTheRoot: a link with no target yet must not create
+// a file outside of the root, or a copy of its path inside.
+func TestWriteRefusesALinkThatLeavesTheRoot(t *testing.T) {
+	outside := t.TempDir()
+	st, dir := seeded(t)
+	require.NoError(t, os.Symlink(filepath.Join(outside, "x.tsvt"), filepath.Join(dir, "absolute.tsvt")))
+	require.NoError(t, os.Symlink("../up.tsvt", filepath.Join(dir, "relative.tsvt")))
+	require.NoError(t, os.Symlink("loop.tsvt", filepath.Join(dir, "loop.tsvt")))
+	for _, name := range []DocPath{"absolute.tsvt", "relative.tsvt", "loop.tsvt"} {
+		_, _, err := st.Put(t.Context(), name, []byte("1\n"), document.ExpectAbsent())
+		require.Error(t, err, name)
+		assert.NoFileExists(t, filepath.Join(dir, "..", "up.tsvt"))
+	}
+	left, err := os.ReadDir(outside)
+	require.NoError(t, err)
+	assert.Empty(t, left)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 4, "the document and the three links")
+}
+
+// TestStagedFileIsBesideItsDocument: a rename works only in one filesystem, and a
+// directory below the root can be another one.
+func TestStagedFileIsBesideItsDocument(t *testing.T) {
+	st, _ := seeded(t)
+	var from string
+	st.root = renameLog{tree: st.root, from: &from}
+	_, _, err := st.Put(t.Context(), "sub/x.tsvt", []byte("1\n"), document.ExpectAbsent())
+	require.NoError(t, err)
+	assert.Equal(t, "sub", filepath.Dir(from))
+}
+
+// renameLog keeps the first name of the last rename.
+type renameLog struct {
+	tree
+	from *string
+}
+
+func (r renameLog) Rename(from, to string) error {
+	*r.from = from
+	return r.tree.Rename(from, to)
+}
+
+// TestTornWriteLeavesTheDocument: a write that fails after the open leaves the
+// document, and no staged file.
+func TestTornWriteLeavesTheDocument(t *testing.T) {
+	st, dir := seeded(t)
+	st.root = faultyTree{tree: st.root, isReadOnly: true}
+	_, err := st.Apply(t.Context(), "a.tsvt", edit(t), oldRev(t))
+	require.ErrorIs(t, err, ErrWrite)
+	saved, err := os.ReadFile(filepath.Join(dir, "a.tsvt"))
+	require.NoError(t, err)
+	assert.Equal(t, "1\n", string(saved))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "no staged file is left")
+}
+
+// faultyTree is a tree in which each operation with an error fails with that error.
+type faultyTree struct {
+	tree
+	openFile   error
+	read       error
+	rename     error
+	remove     error
+	mkdir      error
+	isReadOnly bool
+}
+
+func (f faultyTree) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if f.openFile != nil {
+		return nil, f.openFile
+	}
+	file, err := f.tree.OpenFile(name, flag, perm)
+	if err != nil || !f.isReadOnly {
+		return file, err
+	}
+	return f.Open(name)
+}
+
+func (f faultyTree) ReadFile(name string) ([]byte, error) {
+	if f.read != nil {
+		return nil, f.read
+	}
+	return f.tree.ReadFile(name)
+}
+
+func (f faultyTree) Rename(from, to string) error {
+	if f.rename != nil {
+		return f.rename
+	}
+	return f.tree.Rename(from, to)
+}
+
+func (f faultyTree) Remove(name string) error {
+	if f.remove != nil {
+		return f.remove
+	}
+	return f.tree.Remove(name)
+}
+
+func (f faultyTree) MkdirAll(name string, perm os.FileMode) error {
+	if f.mkdir != nil {
+		return f.mkdir
+	}
+	return f.tree.MkdirAll(name, perm)
 }
 
 // TestPutOverUnparsableExistingIsErrParseNotTheRequests names ErrParse's

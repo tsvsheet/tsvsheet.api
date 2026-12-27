@@ -8,6 +8,7 @@ package client_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ import (
 	tsvsheet "github.com/tsvsheet/go-tsvsheet"
 
 	"github.com/tsvsheet/tsvsheet.api/api"
+	"github.com/tsvsheet/tsvsheet.api/client"
 	"github.com/tsvsheet/tsvsheet.api/document"
 )
 
@@ -101,7 +103,7 @@ func TestMalformedEditsRefusalMapsToTheEngineSentinel(t *testing.T) {
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tA1\tx\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "")
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, "1\n"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrEditsOp)
 }
@@ -150,44 +152,70 @@ func TestPutRefusalMaps(t *testing.T) {
 	assert.ErrorIs(t, err, document.ErrExists)
 }
 
-func TestPutReportsAFaultyReadBackAsUnavailable(t *testing.T) {
+func TestPutReportsTheBodyThatItSent(t *testing.T) {
 	t.Parallel()
-	// The write succeeded, but the server then serves something unusable; the
-	// caller must not receive a snapshot it cannot trust.
-	c := answering(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut {
-			w.WriteHeader(http.StatusCreated)
-			return
-		}
-		w.Header().Set("Content-Type", api.TypeDoc)
-		_, _ = w.Write([]byte("=(\n"))
-	})
-	_, _, err := c.Put(context.Background(), "a.tsvt", []byte("1\n"), document.ExpectAbsent())
-	require.Error(t, err)
-	assert.ErrorIs(t, err, document.ErrUnavailable)
-}
-
-func TestApplyReportsAFaultyReadBackAsUnavailable(t *testing.T) {
-	t.Parallel()
+	// Another writer can change the document right after the write. The caller gets
+	// the state that its own write made, in canonical form.
 	reads := 0
 	c := answering(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusNoContent)
+		if r.Method == http.MethodGet {
+			reads++
+			serveDoc(t, w, "another writer\n")
 			return
 		}
-		reads++
-		w.Header().Set("Content-Type", api.TypeDoc)
-		if reads == 1 {
-			_, _ = w.Write([]byte("1\n"))
+		w.Header().Set("ETag", tagFor(t, "1\t2\n"))
+		w.WriteHeader(http.StatusCreated)
+	})
+	snap, created, err := c.Put(context.Background(), "a.tsvt", []byte("1\t2"), document.ExpectAbsent())
+	require.NoError(t, err)
+	assert.True(t, bool(created))
+	assert.Equal(t, "1\t2\n", string(snap.Text))
+	assert.Zero(t, reads)
+}
+
+func TestPutRefusesAServerThatStoredAnotherDocument(t *testing.T) {
+	t.Parallel()
+	c := answering(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", tagFor(t, "other\n"))
+		w.WriteHeader(http.StatusOK)
+	})
+	_, _, err := c.Put(context.Background(), "a.tsvt", []byte("1\n"), document.ExpectAbsent())
+	require.ErrorIs(t, err, document.ErrUnavailable)
+}
+
+// TestApplyStopsAtAStaleRead: the client folds the batch over what it read, so it
+// must not send a batch for another revision. The server could accept that batch, and
+// the caller would get an error for an edit that landed.
+func TestApplyStopsAtAStaleRead(t *testing.T) {
+	t.Parallel()
+	sent := false
+	c := answering(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			serveDoc(t, w, "1\n")
 			return
 		}
-		_, _ = w.Write([]byte("=(\n"))
+		sent = true
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tA1\tx\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "")
-	require.Error(t, err)
-	assert.ErrorIs(t, err, document.ErrUnavailable)
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, "2\n"))
+	require.ErrorIs(t, err, document.ErrPrecondition)
+	assert.False(t, sent)
+}
+
+// TestClientReadsUnderItsLimits: the limits of the client bound a read as they bound
+// the fold.
+func TestClientReadsUnderItsLimits(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		serveDoc(t, w, "1\t2\n")
+	}))
+	t.Cleanup(server.Close)
+	limits := tsvsheet.DefaultLimits()
+	limits.ResidentCells = 1
+	c := client.NewWithLimits(client.BaseURL(server.URL), server.Client(), limits)
+	_, err := c.Get(context.Background(), "a.tsvt")
+	require.ErrorIs(t, err, tsvsheet.ErrDocTooLarge)
 }
 
 func TestApplyReportsARefusedBatchAfterAGoodRead(t *testing.T) {
@@ -205,7 +233,7 @@ func TestApplyReportsARefusedBatchAfterAGoodRead(t *testing.T) {
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tA1\tx\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "abc")
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, "1\n"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, document.ErrPrecondition)
 }
@@ -231,7 +259,7 @@ func TestApplyReportsWhatItProducedNotWhatItLaterRead(t *testing.T) {
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tB1\t9\n"))
 	require.NoError(t, err)
-	applied, err := c.Apply(context.Background(), "a.tsvt", batch, "")
+	applied, err := c.Apply(context.Background(), "a.tsvt", batch, revOf(t, before))
 	require.NoError(t, err)
 	assert.Equal(t, after, string(applied.New.Text), "the reported state is the one the batch produced")
 	assert.Equal(t, before, string(applied.Old.Text))
@@ -252,7 +280,7 @@ func TestApplyRefusesAServerThatNamesADifferentResult(t *testing.T) {
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tB1\t9\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "")
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, "1\t2\n"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, document.ErrUnavailable)
 }
@@ -271,7 +299,7 @@ func TestApplyRefusesABatchTheLocalFoldRejects(t *testing.T) {
 	})
 	batch, err := tsvsheet.ParseEdits([]byte("setCell\tA1\t#.note\n"))
 	require.NoError(t, err)
-	_, err = c.Apply(context.Background(), "a.tsvt", batch, "")
+	_, err = c.Apply(context.Background(), "a.tsvt", batch, revOf(t, "1\t2\n"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, document.ErrUnavailable)
 }

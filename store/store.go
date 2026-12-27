@@ -8,6 +8,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"os"
 	"sync"
@@ -33,10 +34,11 @@ type RootDir string
 
 // Store serves and mutates the documents under one root directory.
 //
-// Pointer receivers are necessary here: the store wraps an os.Root handle and
-// a mutex serializing check-and-set mutations, neither of which may be copied.
+// Pointer receivers are necessary here: the store holds a mutex that serializes the check
+// and the set of a mutation, and a mutex has no copy.
 type Store struct {
-	root   *os.Root
+	root   tree
+	suffix func() string // names a staged file
 	limits tsvsheet.Limits
 	mu     sync.Mutex
 }
@@ -47,7 +49,7 @@ func Open(dir RootDir, limits tsvsheet.Limits) (*Store, error) {
 	if err != nil {
 		return nil, ErrRootOpen.With(err, "dir", string(dir))
 	}
-	return &Store{root: root, limits: limits}, nil
+	return &Store{root: root, suffix: rand.Text, limits: limits}, nil
 }
 
 // Get reads the document at p, canonicalized: the returned text is the
@@ -138,7 +140,7 @@ func (s *Store) Delete(_ context.Context, p DocPath, expect tsvsheet.RevisionHex
 	if snap.Rev != expect {
 		return document.ErrPrecondition.With(nil, "expect", string(expect), "at", string(snap.Rev))
 	}
-	if err := removeIn(s.root, string(p)); err != nil {
+	if err := s.root.Remove(string(p)); err != nil {
 		return ErrWrite.With(err, "path", string(p))
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -21,8 +22,25 @@ func (s *Store) load(p DocPath) (tsvsheet.Document, Snapshot, error) {
 	if err := document.Validate(p); err != nil {
 		return tsvsheet.Document{}, Snapshot{}, err
 	}
-	if err := s.vetFile(p); err != nil {
+	raw, err := s.read(p)
+	if err != nil {
 		return tsvsheet.Document{}, Snapshot{}, err
+	}
+	doc, err := parseStored(raw, s.limits, p)
+	if err != nil {
+		return tsvsheet.Document{}, Snapshot{}, err
+	}
+	return doc, snapshotOf(doc), nil
+}
+
+// read returns the bytes of the document at p, which must be in the budget.
+func (s *Store) read(p DocPath) ([]byte, error) {
+	if mode, ok := s.modeOf(p); ok && !mode.IsRegular() {
+		// A directory or a pipe with the name of a document is not a document.
+		return nil, document.ErrMissing.With(nil, "path", string(p))
+	}
+	if err := s.vetFile(p); err != nil {
+		return nil, err
 	}
 	raw, err := s.root.ReadFile(string(p))
 	if errors.Is(err, fs.ErrNotExist) || isRefusedPath(err) {
@@ -30,16 +48,21 @@ func (s *Store) load(p DocPath) (tsvsheet.Document, Snapshot, error) {
 		// open — is a client-named path that resolves to nothing servable, so
 		// it is "not found", not a server fault. Reporting it as 500 would both
 		// blame the server and disclose that the escaping name exists.
-		return tsvsheet.Document{}, Snapshot{}, document.ErrMissing.With(err, "path", string(p))
+		return nil, document.ErrMissing.With(err, "path", string(p))
 	}
 	if err != nil {
-		return tsvsheet.Document{}, Snapshot{}, ErrRead.With(err, "path", string(p))
+		return nil, ErrRead.With(err, "path", string(p))
 	}
-	doc, err := parseStored(raw, s.limits, p)
+	return raw, nil
+}
+
+// modeOf returns the mode of the file at p, if there is one.
+func (s *Store) modeOf(p DocPath) (fs.FileMode, bool) {
+	info, err := s.root.Stat(string(p))
 	if err != nil {
-		return tsvsheet.Document{}, Snapshot{}, err
+		return 0, false
 	}
-	return doc, snapshotOf(doc), nil
+	return info.Mode(), true
 }
 
 // parseStored maps the bounded parse's outcomes for a stored document: an
@@ -110,21 +133,85 @@ func (s *Store) check(p DocPath, expect Expect) (Created, error) {
 	return false, nil
 }
 
-// write lands data at p atomically: staged in the same directory, then
-// renamed over the target, so an interrupted write never truncates a document.
+// write lands data at p atomically. It stages the data in a new file of the same
+// directory, flushes the file to the disk, and renames it over the target, so an
+// interrupted write leaves the document as it was. The document keeps its
+// permissions, and a symbolic link stays a link: the write goes to its target.
 func (s *Store) write(p DocPath, data []byte) error {
-	if err := s.ensureDir(p); err != nil {
+	target, err := s.target(p)
+	if err != nil {
 		return err
 	}
-	tmp := string(p) + tempSuffix
-	if err := writeFileIn(s.root, tmp, data, filePerm); err != nil {
-		return ErrWrite.With(err, "path", tmp)
+	if err = s.ensureDir(target); err != nil {
+		return err
 	}
-	if err := renameIn(s.root, tmp, string(p)); err != nil {
-		_ = s.root.Remove(tmp)
-		return ErrWrite.With(err, "path", string(p))
+	perm, err := s.permOf(target)
+	if err != nil {
+		return err
+	}
+	staged := path.Join(path.Dir(string(target)), stagedPrefix+s.suffix())
+	if err = s.stage(staged, data, perm); err != nil {
+		return s.abandon(staged, err, p)
+	}
+	if err = s.root.Rename(staged, string(target)); err != nil {
+		return s.abandon(staged, err, p)
 	}
 	return nil
+}
+
+// abandon removes a staged file and returns the error of the write. A name that the
+// filesystem refuses is a missing document, as it is for a read.
+func (s *Store) abandon(staged string, cause error, p DocPath) error {
+	_ = s.root.Remove(staged)
+	if isRefusedPath(cause) {
+		return document.ErrMissing.With(cause, "path", string(p))
+	}
+	return ErrWrite.With(cause, "path", string(p))
+}
+
+// stage writes data to a new file with the given permissions, and flushes it.
+func (s *Store) stage(name string, data []byte, perm fs.FileMode) error {
+	file, err := s.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	return errors.Join(err, file.Chmod(perm), file.Sync(), file.Close())
+}
+
+// permOf returns the permissions of a document, or those of a new one. A directory or
+// a pipe with the name of a document is refused, so a write does not replace it.
+func (s *Store) permOf(p DocPath) (fs.FileMode, error) {
+	mode, ok := s.modeOf(p)
+	switch {
+	case !ok:
+		return filePerm, nil // nothing to keep; the write reports any fault
+	case !mode.IsRegular():
+		return 0, document.ErrMissing.With(nil, "path", string(p))
+	default:
+		return mode.Perm(), nil
+	}
+}
+
+// target follows the symbolic links of the last path element.
+func (s *Store) target(p DocPath) (DocPath, error) {
+	for range maxLinks {
+		link, ok := s.linkOf(p)
+		if !ok {
+			return p, nil
+		}
+		if filepath.IsAbs(link) {
+			break // an absolute link leaves the root
+		}
+		p = DocPath(path.Join(path.Dir(string(p)), filepath.ToSlash(link)))
+	}
+	return "", document.ErrMissing.With(nil, "path", string(p))
+}
+
+// linkOf returns what the symbolic link at p names, if p is one.
+func (s *Store) linkOf(p DocPath) (string, bool) {
+	link, err := s.root.Readlink(string(p))
+	return link, err == nil
 }
 
 // ensureDir creates the document's parent directory when it has one.
@@ -139,7 +226,7 @@ func (s *Store) ensureDir(p DocPath) error {
 	if dir == "." {
 		return nil
 	}
-	err := mkdirIn(s.root, dir, dirPerm)
+	err := s.root.MkdirAll(dir, dirPerm)
 	switch {
 	case err == nil:
 		return nil
@@ -162,7 +249,10 @@ func snapshotOf(doc tsvsheet.Document) Snapshot {
 // assert these, since none is expressible as an exported sentinel.
 func isRefusedPath(err error) bool {
 	return errors.Is(err, fs.ErrInvalid) || errors.Is(err, syscall.EINVAL) ||
-		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrExist) ||
+		errors.Is(
+			err,
+			syscall.ENOTDIR,
+		) || errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EISDIR) || errors.Is(err, fs.ErrExist) ||
 		strings.Contains(errText(err), escapeMarker)
 }
 
@@ -178,22 +268,24 @@ func errText(err error) string {
 	return err.Error()
 }
 
-// The filesystem operations a mutation performs, as package vars so a test
-// can force each failure — Go offers no way to make a real write, rename, or
-// remove fail at a direct call site. These stubs are process-global, so tests
-// that swap them restore them and run serially.
-var (
-	writeFileIn = func(root *os.Root, name string, data []byte, perm os.FileMode) error {
-		return root.WriteFile(name, data, perm)
-	}
-	renameIn = func(root *os.Root, from, to string) error { return root.Rename(from, to) }
-	removeIn = func(root *os.Root, name string) error { return root.Remove(name) }
-	mkdirIn  = func(root *os.Root, dir string, perm os.FileMode) error { return root.MkdirAll(dir, perm) }
-)
+// tree is the confined directory of a store. The production tree is an [os.Root].
+type tree interface {
+	Open(name string) (*os.File, error)
+	OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error)
+	ReadFile(name string) ([]byte, error)
+	Readlink(name string) (string, error)
+	Stat(name string) (fs.FileInfo, error)
+	Rename(from, to string) error
+	Remove(name string) error
+	MkdirAll(name string, perm fs.FileMode) error
+}
 
-// filePerm is the mode for a stored document; dirPerm for created directories.
+// filePerm is the mode of a new document, and dirPerm of a new directory.
+// stagedPrefix starts the name of a staged file. maxLinks bounds a chain of
+// symbolic links.
 const (
-	filePerm   = 0o600
-	dirPerm    = 0o700
-	tempSuffix = ".tsvsheet-api-staged"
+	filePerm     = 0o600
+	dirPerm      = 0o700
+	stagedPrefix = ".tsvsheet-staged-"
+	maxLinks     = 8
 )

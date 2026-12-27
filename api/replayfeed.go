@@ -4,31 +4,27 @@ package api
 
 import "github.com/tsvsheet/tsvsheet.api/document"
 
-// subscribe registers a subscriber resuming after lastID (0 = live only).
-func (h *hub) subscribe(doc document.DocPath, lastID int64) subscription {
+// subscribe registers a subscriber that resumes after a position. No position means
+// a fresh subscriber, which gets only what happens next: the retained events are a
+// history that it did not ask for.
+func (h *hub) subscribe(doc document.DocPath, last resumePoint) subscription {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	feed := h.feedOf(doc)
 	ch := make(chan feedEvent, subCap)
 	feed.subs[ch] = struct{}{}
-	cancel := func() { h.unsubscribe(doc, ch) }
-	// No resume point means a fresh subscriber: it has just fetched the
-	// document, so replaying the backlog would hand it a history it already
-	// has, at the journal's full retained size.
-	if lastID == 0 {
-		return subscription{live: ch, cancel: cancel}
+	sub := subscription{live: ch, cancel: func() { h.unsubscribe(doc, ch) }}
+	if last == "" {
+		return sub
 	}
-	// A resume point below the retained window or beyond the current sequence
-	// (a restarted server) cannot be replayed — the client must refetch.
+	at := parseEventID(last)
+	// The journal holds the positions floor+1 to seq. A position outside of floor to
+	// seq, or of another journal, has no next event here: the client must read again.
 	floor := feed.seq - int64(len(feed.ring))
-	if lastID < floor || lastID > feed.seq {
-		return subscription{live: ch, cancel: cancel, isReset: true}
+	if at.journal != feed.journal || at.seq < floor || at.seq > feed.seq {
+		sub.isReset = true
+		return sub
 	}
-	var replay []feedEvent
-	for _, event := range feed.ring {
-		if event.id > lastID {
-			replay = append(replay, event)
-		}
-	}
-	return subscription{replay: replay, live: ch, cancel: cancel}
+	sub.replay = append(sub.replay, feed.ring[at.seq-floor:]...)
+	return sub
 }

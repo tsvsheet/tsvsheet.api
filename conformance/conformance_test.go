@@ -1,5 +1,4 @@
-// The document plane's conformance suite: one table of behaviours, run
-// against every Port implementation.
+// The conformance table, run against both ports of this module.
 //
 // This is the artifact that makes the port real rather than decorative. The
 // embedded adapter reaches a filesystem and the client adapter reaches an HTTP
@@ -14,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +30,7 @@ import (
 
 // adapters are the Port implementations every behaviour below must satisfy.
 // Each builder returns a port over a root seeded with the given documents.
-var adapters = map[string]func(*testing.T, map[string]string) document.Port{
+var adapters = map[string]conformance.Factory{
 	"embedded": embeddedPort,
 	"client":   clientPort,
 }
@@ -69,128 +69,54 @@ func openStore(t *testing.T, files map[string]string) *store.Store {
 	return st
 }
 
-// seeded is the document every behaviour starts from.
-const seeded = conformance.Seed
-
-// revisionOf content-addresses source through the engine.
-func revisionOf(t *testing.T, src string) tsvsheet.RevisionHex {
-	t.Helper()
-	doc, err := tsvsheet.ParseDocument([]byte(src))
-	require.NoError(t, err)
-	return tsvsheet.Revision(doc)
-}
-
-// editsOf parses one batch.
-func editsOf(t *testing.T, src string) tsvsheet.Edits {
-	t.Helper()
-	batch, err := tsvsheet.ParseEdits([]byte(src))
-	require.NoError(t, err)
-	return batch
-}
-
-// conform runs one behaviour against every adapter.
-func conform(t *testing.T, name string, files map[string]string, behave func(*testing.T, document.Port)) {
-	t.Helper()
-	for adapter, build := range adapters {
-		t.Run(name+"/"+adapter, func(t *testing.T) {
-			behave(t, build(t, files))
-		})
+func TestConformance(t *testing.T) {
+	for name, open := range adapters {
+		t.Run(name, func(t *testing.T) { conformance.Run(t, open) })
 	}
 }
 
-// oneDoc is the seeded fixture set the suite starts every behaviour from.
-func oneDoc() map[string]string { return conformance.Seeded() }
-
-func TestConformanceGetServesCanonicalSourceAndRevision(t *testing.T) {
-	conform(t, "get", oneDoc(), func(t *testing.T, port document.Port) {
-		snap, err := port.Get(context.Background(), "a.tsvt")
-		require.NoError(t, err)
-		assert.Equal(t, seeded, string(snap.Text))
-		assert.Equal(t, revisionOf(t, seeded), snap.Rev)
-	})
+// TestEmbeddedPortBindsNoListener pins the owner's constraint that a frontend
+// holding the embedded port needs no server: the store package must not reach
+// HTTP at all. Import-level, because a runtime assertion would only prove that
+// one code path stayed quiet.
+func TestEmbeddedPortBindsNoListener(t *testing.T) {
+	for _, pkg := range []string{"../document", "../store"} {
+		source := readPackage(t, pkg)
+		assert.NotContains(t, source, `"net/http"`, pkg+" must not import net/http")
+		assert.NotContains(t, source, `"net"`+"\n", pkg+" must not import net")
+	}
 }
 
-func TestConformanceGetCanonicalizes(t *testing.T) {
-	// A stored document missing its trailing newline is served canonical, and
-	// the revision addresses the canonical bytes rather than the raw file.
-	conform(t, "canonicalize", map[string]string{"a.tsvt": "1\t2"}, func(t *testing.T, port document.Port) {
-		snap, err := port.Get(context.Background(), "a.tsvt")
-		require.NoError(t, err)
-		assert.Equal(t, "1\t2\n", string(snap.Text))
-		assert.Equal(t, revisionOf(t, "1\t2\n"), snap.Rev)
-	})
+// readPackage concatenates a package's non-test Go sources.
+func readPackage(t *testing.T, pkg string) string {
+	t.Helper()
+	entries, err := os.ReadDir(pkg)
+	require.NoError(t, err)
+	var all strings.Builder
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		content, readErr := os.ReadFile(filepath.Join(pkg, entry.Name()))
+		require.NoError(t, readErr)
+		_, _ = all.Write(content)
+	}
+	return all.String()
 }
 
-func TestConformanceGetMissing(t *testing.T) {
-	conform(t, "missing", oneDoc(), func(t *testing.T, port document.Port) {
-		_, err := port.Get(context.Background(), "absent.tsvt")
-		require.Error(t, err)
-		assert.ErrorIs(t, err, document.ErrMissing)
-	})
-}
-
-func TestConformanceGetRefusedPath(t *testing.T) {
-	conform(t, "refused-path", oneDoc(), func(t *testing.T, port document.Port) {
-		_, err := port.Get(context.Background(), "../escape.tsvt")
-		require.Error(t, err)
-		assert.ErrorIs(t, err, document.ErrMissing)
-	})
-}
-
-func TestConformanceApplyAdvancesTheDocument(t *testing.T) {
-	conform(t, "apply", oneDoc(), func(t *testing.T, port document.Port) {
-		applied, err := port.Apply(
-			context.Background(),
-			"a.tsvt",
-			editsOf(t, "setCell\tB1\t9\n"),
-			revisionOf(t, seeded),
-		)
-		require.NoError(t, err)
-		assert.Equal(t, revisionOf(t, seeded), applied.Old.Rev)
-		assert.Equal(t, revisionOf(t, "1\t9\n3\t=A1+B1\n"), applied.New.Rev)
-		snap, err := port.Get(context.Background(), "a.tsvt")
-		require.NoError(t, err)
-		assert.Equal(t, "1\t9\n3\t=A1+B1\n", string(snap.Text))
-	})
-}
-
-func TestConformanceApplyStaleRevisionRefuses(t *testing.T) {
-	conform(t, "apply-stale", oneDoc(), func(t *testing.T, port document.Port) {
-		_, err := port.Apply(context.Background(), "a.tsvt", editsOf(t, "setCell\tB1\t9\n"), revisionOf(t, "other\n"))
-		require.Error(t, err)
-		assert.ErrorIs(t, err, document.ErrPrecondition)
-		snap, getErr := port.Get(context.Background(), "a.tsvt")
-		require.NoError(t, getErr)
-		assert.Equal(t, seeded, string(snap.Text), "a refused batch leaves the document untouched")
-	})
-}
-
-func TestConformanceApplyConflictingInBandBaseRefuses(t *testing.T) {
-	conform(t, "apply-base-conflict", oneDoc(), func(t *testing.T, port document.Port) {
-		batch := editsOf(t, "#.base\t"+string(revisionOf(t, "other\n"))+"\nsetCell\tB1\t9\n")
-		_, err := port.Apply(context.Background(), "a.tsvt", batch, revisionOf(t, seeded))
-		require.Error(t, err)
-		assert.ErrorIs(t, err, tsvsheet.ErrEditsBase)
-	})
-}
-
-func TestConformanceApplyRefusedOp(t *testing.T) {
-	conform(t, "apply-refused-op", oneDoc(), func(t *testing.T, port document.Port) {
-		// A comment-marker cell would delete its row on the next read, so the
-		// engine refuses it — through either adapter, as the same sentinel.
-		batch := editsOf(t, "setCell\tA1\t#.note\n")
-		_, err := port.Apply(context.Background(), "a.tsvt", batch, revisionOf(t, seeded))
-		require.Error(t, err)
-		assert.ErrorIs(t, err, tsvsheet.ErrEditsApply)
-	})
-}
-
-func TestConformanceApplyMissingDocument(t *testing.T) {
-	conform(t, "apply-missing", oneDoc(), func(t *testing.T, port document.Port) {
-		_, err := port.Apply(context.Background(), "absent.tsvt", editsOf(t, "setCell\tA1\t1\n"), revisionOf(t, seeded))
-		require.Error(t, err)
-		assert.ErrorIs(t, err, document.ErrMissing)
-	})
+// TestConformanceARefusedWritePathIsMissingNotAServerFault pins that a path
+// the filesystem will not accept reads as "not found" on the write side too,
+// rather than blaming the server and disclosing that the escaping name exists.
+func TestConformanceARefusedWritePathIsMissingNotAServerFault(t *testing.T) {
+	for name, open := range adapters {
+		t.Run(name, func(t *testing.T) {
+			port := open(t, conformance.Seeded())
+			_, _, err := port.Put(context.Background(), "a.tsvt/nested.tsvt", []byte("1\n"), document.ExpectAbsent())
+			require.Error(t, err)
+			assert.ErrorIs(t, err, document.ErrMissing)
+			assert.NotContains(t, err.Error(), "mkdirat", "no syscall text reaches a caller")
+		})
+	}
 }
 
 // tightAdapters mirror adapters with a one-cell resident budget, so the

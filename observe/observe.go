@@ -54,7 +54,7 @@ type Metrics interface {
 // It forwards Flush deliberately: the event feed type-asserts its writer for
 // http.Flusher and simply stops flushing when the assertion fails, so a
 // wrapper omitting the method would break SSE streaming with no error raised
-// anywhere. TestRecorderForwardsFlushSoTheFeedKeepsStreaming states that.
+// anywhere. TestRecorderForwardsFlush states that.
 type recorder struct {
 	http.ResponseWriter
 	// The counts are held behind a pointer rather than written through a

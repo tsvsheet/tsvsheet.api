@@ -4,6 +4,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	tsvsheet "github.com/tsvsheet/go-tsvsheet"
@@ -26,6 +27,7 @@ func (handler Handler) put(w http.ResponseWriter, r *http.Request, doc document.
 	if !ok {
 		return
 	}
+	defer handler.turns.take(doc)()
 	snap, created, err := handler.config.Port.Put(r.Context(), doc, body, expect)
 	if err != nil {
 		handler.writeError(w, err)
@@ -75,6 +77,7 @@ func (handler Handler) post(w http.ResponseWriter, r *http.Request, doc document
 	if !ok {
 		return
 	}
+	defer handler.turns.take(doc)()
 	if handler.replayed(w, r, doc, body) {
 		return
 	}
@@ -89,7 +92,11 @@ func (handler Handler) apply(
 	body []byte,
 	rev tsvsheet.RevisionHex,
 ) {
-	batch, err := tsvsheet.ParseEdits(body)
+	batch, err := tsvsheet.ParseEditsWith(body, handler.config.Limits)
+	if errors.Is(err, tsvsheet.ErrDocTooLarge) {
+		handler.writeError(w, err)
+		return
+	}
 	if err != nil {
 		writeProblem(w, http.StatusBadRequest, problemBadEdits, problemDetail(err.Error()))
 		return
@@ -106,7 +113,8 @@ func (handler Handler) apply(
 }
 
 // announce broadcasts the applied batch (and, with the compute plane, the
-// recomputed-cells delta).
+// recomputed-cells delta). A computed value that holds a TAB or a line break has no
+// form in the delta, so the feed asks the client to read the document again.
 func (handler Handler) announce(doc document.DocPath, applied document.Applied, body []byte) {
 	payload := metaBase + "\t" + string(applied.Old.Rev) + "\n" +
 		metaRev + "\t" + string(applied.New.Rev) + "\n" + string(body)
@@ -114,9 +122,14 @@ func (handler Handler) announce(doc document.DocPath, applied document.Applied, 
 	if handler.config.ComputeEnabled == DocumentPlaneOnly {
 		return
 	}
-	delta := cellsDelta(handler.computedGrid(applied.Old), handler.computedGrid(applied.New))
-	if delta != "" {
-		handler.hub.broadcast(doc, eventComputed, metaRev+"\t"+string(applied.New.Rev)+"\n"+delta)
+	at := handler.config.Clock()
+	delta, err := cellsDelta(handler.computedGrid(applied.Old, at), handler.computedGrid(applied.New, at))
+	rev := metaRev + "\t" + string(applied.New.Rev)
+	switch {
+	case err != nil:
+		handler.hub.broadcast(doc, eventReset, rev)
+	case delta != "":
+		handler.hub.broadcast(doc, eventComputed, rev+"\n"+delta)
 	}
 }
 
@@ -127,10 +140,11 @@ func (handler Handler) delete(w http.ResponseWriter, r *http.Request, doc docume
 		writeProblem(w, status, problemOf(status), problemDetail(err.Error()))
 		return
 	}
+	defer handler.turns.take(doc)()
 	if err := handler.config.Port.Delete(r.Context(), doc, rev); err != nil {
 		handler.writeError(w, err)
 		return
 	}
-	handler.hub.broadcast(doc, eventDeleted, "")
+	handler.hub.end(doc)
 	w.WriteHeader(http.StatusNoContent)
 }

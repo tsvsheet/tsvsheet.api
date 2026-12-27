@@ -22,8 +22,8 @@ func revisionOf(tag entityTag) tsvsheet.RevisionHex {
 // snapshotOf parses served source into a snapshot, verifying that the
 // revision the server named is the address of the bytes it sent — a server
 // whose header and body disagree is unusable, not merely wrong.
-func snapshotOf(body []byte, rev tsvsheet.RevisionHex) (document.Snapshot, error) {
-	doc, err := tsvsheet.ParseDocument(body)
+func snapshotOf(body []byte, rev tsvsheet.RevisionHex, limits tsvsheet.Limits) (document.Snapshot, error) {
+	doc, err := tsvsheet.ParseDocumentWith(body, limits)
 	if err != nil {
 		return document.Snapshot{}, document.ErrUnavailable.With(err, "rev", string(rev))
 	}
@@ -51,23 +51,31 @@ type problemBody struct {
 // unrecognized refusal is ErrUnavailable rather than a guess: inventing a
 // sentinel would make the two adapters disagree silently.
 func problemError(got answer) error {
-	if sentinel, ok := sentinels[slugOf(got.body)]; ok {
-		return sentinel.With(nil, "status", got.status, "detail", detailOf(got.body))
-	}
-	return document.ErrUnavailable.With(nil, "status", got.status, "detail", detailOf(got.body))
+	return sentinelOf(slugOf(got.body)).With(nil, "status", got.status, "detail", detailOf(got.body))
 }
 
-// sentinels maps each problem slug to the error the embedded port returns for
+// sentinelOf maps a problem slug to the error the embedded port returns for
 // the same cause.
-var sentinels = map[api.ProblemSlug]interface{ With(error, ...any) error }{
-	api.SlugNotFound:     document.ErrMissing,
-	api.SlugPrecondition: document.ErrPrecondition,
-	api.SlugConflict:     document.ErrExists,
-	api.SlugBadDocument:  document.ErrSyntax,
-	api.SlugDocTooLarge:  tsvsheet.ErrDocTooLarge,
-	api.SlugStaleBase:    tsvsheet.ErrEditsBase,
-	api.SlugRefusedEdits: tsvsheet.ErrEditsApply,
-	api.SlugBadEdits:     tsvsheet.ErrEditsOp,
+func sentinelOf(slug api.ProblemSlug) sentinel {
+	known, ok := map[api.ProblemSlug]sentinel{
+		api.SlugNotFound:     document.ErrMissing,
+		api.SlugPrecondition: document.ErrPrecondition,
+		api.SlugConflict:     document.ErrExists,
+		api.SlugBadDocument:  document.ErrSyntax,
+		api.SlugDocTooLarge:  tsvsheet.ErrDocTooLarge,
+		api.SlugStaleBase:    tsvsheet.ErrEditsBase,
+		api.SlugRefusedEdits: tsvsheet.ErrEditsApply,
+		api.SlugBadEdits:     tsvsheet.ErrEditsOp,
+	}[slug]
+	if !ok {
+		return document.ErrUnavailable
+	}
+	return known
+}
+
+// sentinel is an error constant that can carry details.
+type sentinel interface {
+	With(cause error, details ...any) error
 }
 
 // slugOf reads the problem type's trailing slug.

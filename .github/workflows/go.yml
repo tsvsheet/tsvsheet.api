@@ -32,7 +32,7 @@ on:
       - ".standards.yaml"
       - ".github/workflows/go.yml"
   schedule:
-    - cron: "5 17 17 * *"
+    - cron: "55 23 3 * *"
   workflow_dispatch:
 concurrency:
   group: go-${{ github.ref }}
