@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/gomatic/go-error v0.3.19
 	github.com/stretchr/testify v1.12.1
-	github.com/tsvsheet/go-tsvsheet v0.30.0
+	github.com/tsvsheet/go-tsvsheet v0.31.0
 )
 
 require (

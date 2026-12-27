@@ -6,8 +6,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/tsvsheet/go-isnow v0.1.13 h1:SR5GnBbe5CLZhxNHTgTfO15Gg0/sOq8AF7fBQ03+GZI=
 github.com/tsvsheet/go-isnow v0.1.13/go.mod h1:fppbDZIlRZAm1pDOfs2tCbDQUmA4rYgPLL/rr5WLvm8=
-github.com/tsvsheet/go-tsvsheet v0.30.0 h1:5TlU1MIMZanCUKWFm6k+IqrjLduChXgC8o/ZtOsSLJ4=
-github.com/tsvsheet/go-tsvsheet v0.30.0/go.mod h1:6ReP96Yj3MCz6MCKxYKJ/kqL0uiLfnxofnj3VmBXo2U=
+github.com/tsvsheet/go-tsvsheet v0.31.0 h1:/UCX+wyeF93ezW1+IJMQ9RTcpxdrirWIv35WRNfSHm8=
+github.com/tsvsheet/go-tsvsheet v0.31.0/go.mod h1:6ReP96Yj3MCz6MCKxYKJ/kqL0uiLfnxofnj3VmBXo2U=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 h1:ex206bKw+v3K0dm3andkrIF+ijyQKJG1pLgwQ2PYdQM=
