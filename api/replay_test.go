@@ -37,3 +37,16 @@ func TestRememberWithoutKeyIsNoOp(t *testing.T) {
 	handler.remember(httptest.NewRequest(http.MethodPost, "/doc", nil), "doc", "r", []byte("body"))
 	assert.Empty(t, handler.replay.seen)
 }
+
+func TestARetryGetsTheResultAndNothingElse(t *testing.T) {
+	port := newSlowPort(t)
+	h := NewHandler(Config{Port: port, Clock: fixedClock})
+	header := map[string]string{"Content-Type": TypeEdits, "If-Match": `"any"`, "Idempotency-Key": "k"}
+	for range 2 {
+		rec := do(h, http.MethodPost, "/a.tsvt", "setCell\tA1\t2\n", header)
+		assert.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Equal(t, etag(t, "2\n"), rec.Header().Get("ETag"))
+		assert.Empty(t, rec.Body.String())
+	}
+	assert.Equal(t, 1, port.state.applied)
+}

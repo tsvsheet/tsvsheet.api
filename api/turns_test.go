@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -150,4 +151,35 @@ func TestTurnsAreOfOneDocument(t *testing.T) {
 		assert.True(t, got)
 		assert.Empty(t, held.open)
 	})
+}
+
+func TestEachChangeAndEachFeedWaitsForItsTurn(t *testing.T) {
+	for method, header := range map[string]map[string]string{
+		http.MethodPut:    {"Content-Type": TypeDoc, "If-Match": `"any"`},
+		http.MethodPost:   {"Content-Type": TypeEdits, "If-Match": `"any"`},
+		http.MethodDelete: {"If-Match": `"any"`},
+		http.MethodHead:   {"Accept": TypeStream},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			h := NewHandler(Config{Port: newSlowPort(t), Limits: tsvsheet.DefaultLimits(), Clock: fixedClock})
+			req := httptest.NewRequest(method, "/a.tsvt", strings.NewReader("setCell\tA1\t2\n"))
+			for name, value := range header {
+				req.Header.Set(name, value)
+			}
+			answered := make(chan struct{})
+			release := h.turns.take("a.tsvt")
+			go func() {
+				h.ServeHTTP(httptest.NewRecorder(), req)
+				close(answered)
+			}()
+			synctest.Wait()
+			select {
+			case <-answered:
+				assert.Fail(t, "answered out of turn", method)
+			default:
+			}
+			release()
+			<-answered
+		})
+	}
 }

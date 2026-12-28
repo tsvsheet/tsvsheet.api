@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	tsvsheet "github.com/tsvsheet/go-tsvsheet"
 
+	"github.com/tsvsheet/tsvsheet.api/api"
 	"github.com/tsvsheet/tsvsheet.api/client"
 	"github.com/tsvsheet/tsvsheet.api/document"
 )
@@ -189,4 +190,38 @@ func TestBaseURLCanEndInASlash(t *testing.T) {
 		_, err := client.New(client.BaseURL(server.URL+base), server.Client()).Get(context.Background(), "a.tsvt")
 		require.NoError(t, err, base)
 	}
+}
+
+// recordingDoer answers each request with one body, and keeps what it saw.
+type recordingDoer struct {
+	accept *string
+	body   *closableBody
+}
+
+func (d recordingDoer) Do(req *http.Request) (*http.Response, error) {
+	*d.accept = req.Header.Get("Accept")
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: d.body}, nil
+}
+
+// closableBody is a body that knows whether it was closed.
+type closableBody struct {
+	io.Reader
+	isClosed bool
+}
+
+func (b *closableBody) Close() error {
+	b.isClosed = true
+	return nil
+}
+
+// TestAReadAsksForTheDocumentAndClosesTheBody: without the Accept header a server may
+// answer with another form of the sheet, and an open body keeps its connection.
+func TestAReadAsksForTheDocumentAndClosesTheBody(t *testing.T) {
+	t.Parallel()
+	accept, body := "", &closableBody{Reader: strings.NewReader("1\n")}
+	_, err := client.New("http://example.invalid", recordingDoer{accept: &accept, body: body}).
+		Get(context.Background(), "a.tsvt")
+	require.Error(t, err, "the answer has no entity tag")
+	assert.Equal(t, api.TypeDoc, accept)
+	assert.True(t, body.isClosed)
 }

@@ -405,3 +405,51 @@ func TestStore_ScanRefusedFileFallsToTheReadPath(t *testing.T) {
 	_, err = st.Get(context.Background(), "longline.tsvt")
 	require.ErrorIs(t, err, ErrParse)
 }
+
+// openLog keeps each file that it opens for reading.
+type openLog struct {
+	tree
+	opened *[]*os.File
+}
+
+func (l openLog) Open(name string) (*os.File, error) {
+	file, err := l.tree.Open(name)
+	*l.opened = append(*l.opened, file)
+	return file, err
+}
+
+// TestAReadClosesWhatItOpens: a server that kept one file for each read would run out.
+func TestAReadClosesWhatItOpens(t *testing.T) {
+	st, _ := seeded(t)
+	var opened []*os.File
+	st.root = openLog{tree: st.root, opened: &opened}
+	_, err := st.Get(t.Context(), "a.tsvt")
+	require.NoError(t, err)
+	require.NotEmpty(t, opened)
+	for _, file := range opened {
+		assert.ErrorIs(t, file.Close(), os.ErrClosed)
+	}
+}
+
+// TestADocumentOfExactlyTheBudgetIsServed: the budget is the largest document that is
+// served, and not the smallest that is refused.
+func TestADocumentOfExactlyTheBudgetIsServed(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "two.tsvt"), []byte("1\t2\n"), 0o600))
+	limits := tsvsheet.DefaultLimits()
+	limits.ResidentCells = 2
+	st, err := Open(RootDir(dir), limits)
+	require.NoError(t, err)
+	_, err = st.Get(t.Context(), "two.tsvt")
+	assert.NoError(t, err)
+}
+
+// TestANewDirectoryIsForItsOwnerOnly: the documents in it are, and a name says a lot.
+func TestANewDirectoryIsForItsOwnerOnly(t *testing.T) {
+	st, dir := seeded(t)
+	_, _, err := st.Put(t.Context(), "sub/b.tsvt", []byte("1\n"), document.ExpectAbsent())
+	require.NoError(t, err)
+	info, err := os.Stat(filepath.Join(dir, "sub"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+}

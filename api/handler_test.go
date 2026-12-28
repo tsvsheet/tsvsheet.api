@@ -213,3 +213,30 @@ func TestBatchIsBoundedByTheLimits(t *testing.T) {
 func TestClockDefaultsToTheSystem(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), NewHandler(Config{}).config.Clock(), time.Minute)
 }
+
+func TestOptionsAnswersWithoutABody(t *testing.T) {
+	h := newHandler(t, map[string]string{"a.tsvt": "1\n"}, DocumentPlaneOnly)
+	rec := do(h, http.MethodOptions, "/a.tsvt", "", nil)
+	assert.Equal(t, http.StatusNoContent, rec.Code)
+	assert.Equal(t, allowedMethods, rec.Header().Get("Allow"))
+}
+
+func TestARefusedPreconditionSaysWhich(t *testing.T) {
+	h := newHandler(t, map[string]string{"a.tsvt": "1\n"}, DocumentPlaneOnly)
+	rev := revision(t, "1\n")
+	for header, want := range map[string]struct {
+		slug problemSlug
+		code int
+	}{
+		"":        {code: http.StatusPreconditionRequired, slug: problemPrecondReq},
+		`""`:      {code: http.StatusBadRequest, slug: problemBadRequest},
+		rev:       {code: http.StatusBadRequest, slug: problemBadRequest},
+		`"` + rev: {code: http.StatusBadRequest, slug: problemBadRequest},
+		rev + `"`: {code: http.StatusBadRequest, slug: problemBadRequest},
+	} {
+		rec := do(h, http.MethodDelete, "/a.tsvt", "", map[string]string{"If-Match": header})
+		assert.Equal(t, want.code, rec.Code, header)
+		assert.Contains(t, rec.Body.String(), `"`+ProblemBase+string(want.slug)+`"`, header)
+	}
+	assert.Equal(t, http.StatusOK, do(h, http.MethodGet, "/a.tsvt", "", nil).Code, "the document is still there")
+}

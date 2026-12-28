@@ -12,7 +12,9 @@ import (
 	"context"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -182,4 +184,36 @@ func TestOverBudgetDocumentRefusesAcrossAdapters(t *testing.T) {
 			assert.NoError(t, err, "an in-budget write on the same port succeeds — only the budget refuses")
 		})
 	}
+}
+
+// TestTheSuiteRefusesABrokenPort runs the suite over each broken port in a second
+// process, because a failure of the suite is the result that is wanted.
+func TestTheSuiteRefusesABrokenPort(t *testing.T) {
+	t.Parallel()
+
+	for name, broken := range faults() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			run := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestABrokenPort$", "-test.v")
+			run.Env = append(os.Environ(), faultVariable+"="+name)
+			out, err := run.CombinedOutput()
+			require.Error(t, err)
+			for _, behaviour := range broken.refused {
+				assert.Regexp(t, regexp.MustCompile(`--- FAIL: TestABrokenPort/`+behaviour+` `), string(out))
+			}
+			assert.NotContains(t, strings.ToLower(string(out)), "panic:")
+		})
+	}
+}
+
+// TestABrokenPort is the second process of the test above. Without a fault to run, it
+// holds that the wrapper itself breaks nothing.
+func TestABrokenPort(t *testing.T) {
+	broken := faults()[os.Getenv(faultVariable)].port
+	conformance.Run(t, func(t *testing.T, files map[string]string) document.Port {
+		t.Helper()
+		port := broken
+		port.Port = openStore(t, files)
+		return port
+	})
 }

@@ -49,10 +49,9 @@ const (
 	shapeRange
 )
 
-// shapeOf classifies the span, normalized first so a reversed reference has
-// the shape its rectangle has.
+// shapeOf classifies the span. It asks only which corners are level, so a reversed
+// reference has the shape its rectangle has.
 func (s refSpan) shapeOf() shape {
-	s = normalized(s)
 	oneRow, oneCol := s.from.Row == s.to.Row, s.from.Col == s.to.Col
 	switch {
 	case oneRow && oneCol:

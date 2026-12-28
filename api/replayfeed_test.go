@@ -174,7 +174,8 @@ func TestHubDropsSaturatedSubscriber(t *testing.T) {
 		seen++
 	}
 	assert.Equal(t, subCap, seen)
-	// A cancel after the drop is a no-op, and later broadcasts don't panic.
+	// Later broadcasts don't panic, before and after a cancel, which is a no-op.
+	h.broadcast("doc", eventChanged, "between")
 	sub.cancel()
 	h.broadcast("doc", eventChanged, "after")
 }

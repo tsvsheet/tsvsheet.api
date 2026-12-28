@@ -224,3 +224,12 @@ func TestTheTagNamesTheMediaType(t *testing.T) {
 	require.Equal(t, sheet.Body.String(), plain.Body.String())
 	assert.NotEqual(t, sheet.Header().Get("ETag"), plain.Header().Get("ETag"))
 }
+
+func TestACacheAsksAgain(t *testing.T) {
+	h := newHandler(t, map[string]string{"a.tsvt": "1\t=A1+1\n"}, WithComputePlane)
+	for accept, want := range map[string]string{TypeDoc: "no-cache", TypeSheet: "no-cache", TypeStream: "no-store"} {
+		rec := do(h, http.MethodHead, "/a.tsvt", "", map[string]string{"Accept": accept})
+		require.Equal(t, http.StatusOK, rec.Code, accept)
+		assert.Equal(t, want, rec.Header().Get("Cache-Control"), accept)
+	}
+}
