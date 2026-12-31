@@ -4,10 +4,10 @@ github.com/gomatic/go-error v0.3.19 h1:sQT50Bvr7CcP/3u3x0dBn5fwt7isnlRyFsq2xXoR3
 github.com/gomatic/go-error v0.3.19/go.mod h1:XPjAqnpGvEoSMc+lxNrNSFKFK/ldMze88+5hR2cw4eE=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/tsvsheet/go-isnow v0.1.13 h1:SR5GnBbe5CLZhxNHTgTfO15Gg0/sOq8AF7fBQ03+GZI=
-github.com/tsvsheet/go-isnow v0.1.13/go.mod h1:fppbDZIlRZAm1pDOfs2tCbDQUmA4rYgPLL/rr5WLvm8=
-github.com/tsvsheet/go-tsvsheet v0.31.0 h1:/UCX+wyeF93ezW1+IJMQ9RTcpxdrirWIv35WRNfSHm8=
-github.com/tsvsheet/go-tsvsheet v0.31.0/go.mod h1:6ReP96Yj3MCz6MCKxYKJ/kqL0uiLfnxofnj3VmBXo2U=
+github.com/tsvsheet/go-isnow v0.1.14 h1:1lCetY2/+UOG7yIym8fcmlDeuojSwzUAPePcdEmRdwQ=
+github.com/tsvsheet/go-isnow v0.1.14/go.mod h1:fppbDZIlRZAm1pDOfs2tCbDQUmA4rYgPLL/rr5WLvm8=
+github.com/tsvsheet/go-tsvsheet v0.31.1 h1:RGSD6QKUUehCkl8GsKT5eSZVK3Oo+w0gQzDF3ZgiSTc=
+github.com/tsvsheet/go-tsvsheet v0.31.1/go.mod h1:gfqgf7JW2po6OqEy7nDFLbvoB1uEhK6QUQgt6qFGlKw=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 h1:ex206bKw+v3K0dm3andkrIF+ijyQKJG1pLgwQ2PYdQM=
